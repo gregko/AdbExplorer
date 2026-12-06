@@ -3,16 +3,20 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using AdbExplorer.Helpers;
 using AdbExplorer.Models;
 using Microsoft.Win32;
 
 namespace AdbExplorer.Services
 {
     /// <summary>
-    /// Provides app management for WSA (Windows Subsystem for Android) devices
-    /// by reading app metadata directly from the Windows registry and filesystem.
+    /// Provides app management for WSA (Windows Subsystem for Android) devices.
+    /// The list of apps comes from Android over ADB when it can be reached; app names and icons
+    /// come from what WSA keeps on Windows: its entries under the registry's Uninstall key, its
+    /// Start menu shortcuts and its icon cache. Without ADB the list is made from those alone.
     /// </summary>
     public class AppService
     {
@@ -22,6 +26,9 @@ namespace AdbExplorer.Services
         private const string UninstallRegistryPath =
             @"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
+        // WSA's ADB address when Developer mode is on in WSA Settings
+        private const string WsaAdbAddress = "127.0.0.1:58526";
+
         private static readonly string WsaLocalStatePath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Packages", WsaPackageFamilyName, "LocalState");
@@ -29,6 +36,36 @@ namespace AdbExplorer.Services
         private static readonly string WsaClientPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Microsoft", "WindowsApps", WsaPackageFamilyName, "WsaClient.exe");
+
+        private static readonly Regex PackageNameRegex =
+            new(@"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$", RegexOptions.Compiled);
+
+        private static readonly Regex WsaLaunchArgumentsRegex =
+            new(@"^\s*/launch\s+wsa://([A-Za-z0-9_.]+)\s*$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private AdbService? adbService;
+        private string? deviceId;
+
+        public AppService()
+        {
+        }
+
+        /// <summary>
+        /// An AppService that asks Android over ADB which apps are installed: deviceId when it is
+        /// connected, otherwise a connected WSA device it finds itself.
+        /// </summary>
+        public AppService(AdbService? adbService, string? deviceId)
+        {
+            this.adbService = adbService;
+            this.deviceId = deviceId;
+        }
+
+        private AdbService Adb => adbService ??= new AdbService();
+
+        /// <summary>
+        /// Why the last GetInstalledApps call could not ask Android, or null when it did.
+        /// </summary>
+        public string? LastDeviceProblem { get; private set; }
 
         /// <summary>
         /// Returns true if WSA is installed on this system.
@@ -39,40 +76,41 @@ namespace AdbExplorer.Services
         }
 
         /// <summary>
-        /// Lists installed WSA apps by reading the Windows registry.
-        /// Returns apps with display names, icons, and package names.
+        /// Lists the installed apps that have a launcher icon, with display names and icons.
+        /// Asks Android over ADB; when it cannot be reached, uses WSA's registry entries and
+        /// Start menu shortcuts, which can miss apps or still list removed ones.
         /// </summary>
         public List<AppInfo> GetInstalledApps(bool includeSystemApps = false)
         {
+            var registryApps = ReadRegistryApps();
+            var shortcutApps = ReadStartMenuApps();
+            var deviceApps = ReadDeviceApps(out string? deviceProblem);
+            LastDeviceProblem = deviceProblem;
+
+            IEnumerable<string> packages = deviceApps != null
+                ? deviceApps.Launchable
+                : registryApps.Keys.Union(shortcutApps.Keys, StringComparer.Ordinal);
+
             var apps = new List<AppInfo>();
-
-            using var uninstallKey = Registry.CurrentUser.OpenSubKey(UninstallRegistryPath);
-            if (uninstallKey == null) return apps;
-
-            foreach (string subKeyName in uninstallKey.GetSubKeyNames())
+            foreach (string packageName in packages)
             {
-                using var appKey = uninstallKey.OpenSubKey(subKeyName);
-                if (appKey == null) continue;
+                bool isSystemApp = deviceApps?.UserInstalled != null
+                    ? !deviceApps.UserInstalled.Contains(packageName) && !UserFacingGoogleApps.Contains(packageName)
+                    : IsSystemPackage(packageName);
 
-                string? androidPackage = appKey.GetValue("AndroidPackageName") as string;
-                if (string.IsNullOrEmpty(androidPackage)) continue;
-
-                if (!includeSystemApps && IsSystemPackage(androidPackage))
+                if (!includeSystemApps && isSystemApp)
                     continue;
 
-                string? displayName = appKey.GetValue("DisplayName") as string;
-                string? displayIcon = appKey.GetValue("DisplayIcon") as string;
-                string? publisher = appKey.GetValue("Publisher") as string;
+                registryApps.TryGetValue(packageName, out var registryApp);
+                shortcutApps.TryGetValue(packageName, out var shortcutApp);
 
-                var appInfo = new AppInfo
+                apps.Add(new AppInfo
                 {
-                    PackageName = androidPackage,
-                    Label = !string.IsNullOrEmpty(displayName) ? displayName : DeriveLabel(androidPackage),
-                    IsSystemApp = IsSystemPackage(androidPackage),
-                    Icon = LoadIcon(androidPackage, displayIcon)
-                };
-
-                apps.Add(appInfo);
+                    PackageName = packageName,
+                    Label = FirstNonEmpty(registryApp?.DisplayName, shortcutApp?.Label) ?? DeriveLabel(packageName),
+                    IsSystemApp = isSystemApp,
+                    Icon = LoadIcon(packageName, registryApp?.DisplayIcon, shortcutApp?.IconPath, shortcutApp?.IconIndex ?? 0)
+                });
             }
 
             apps.Sort((a, b) => string.Compare(a.Label, b.Label, StringComparison.OrdinalIgnoreCase));
@@ -116,54 +154,29 @@ namespace AdbExplorer.Services
         }
 
         /// <summary>
-        /// Uninstalls a WSA app via ADB and removes its registry key only after
-        /// ADB reports a successful uninstall.
+        /// Uninstalls a WSA app via ADB. Only after ADB reports a successful uninstall, removes
+        /// its registry key and its WSA Start menu shortcut, so neither lists the app any longer.
         /// </summary>
         public bool UninstallApp(string packageName)
         {
-            using var process = Process.Start(new ProcessStartInfo
-            {
-                FileName = "adb",
-                Arguments = $"uninstall {packageName}",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            });
+            string id = ResolveDeviceId(out string? problem)
+                ?? throw new InvalidOperationException(problem ?? "Android is not reachable over ADB.");
 
-            if (process == null)
-                throw new InvalidOperationException("Failed to start adb.");
-
-            var outputTask = process.StandardOutput.ReadToEndAsync();
-            var errorTask = process.StandardError.ReadToEndAsync();
-
-            if (!process.WaitForExit(30000))
-            {
-                try
-                {
-                    process.Kill();
-                }
-                catch
-                {
-                    // Ignore cleanup failure.
-                }
-
+            var result = Adb.RunAdb($"-s {id} uninstall {packageName}", 30000);
+            if (result.TimedOut)
                 throw new TimeoutException("ADB timed out while uninstalling the app.");
-            }
 
-            string output = outputTask.GetAwaiter().GetResult();
-            string error = errorTask.GetAwaiter().GetResult();
-            string details = FormatAdbProcessOutput(output, error);
+            string details = FormatAdbProcessOutput(result.Output, result.Error);
 
-            if (process.ExitCode != 0)
+            if (result.ExitCode != 0)
             {
                 throw new InvalidOperationException(
                     string.IsNullOrEmpty(details)
-                        ? $"adb uninstall exited with code {process.ExitCode}."
+                        ? $"adb uninstall exited with code {result.ExitCode}."
                         : $"adb uninstall failed:{Environment.NewLine}{details}");
             }
 
-            if (!IsSuccessfulAdbUninstall(output, error))
+            if (!IsSuccessfulAdbUninstall(result.Output, result.Error))
             {
                 throw new InvalidOperationException(
                     string.IsNullOrEmpty(details)
@@ -172,11 +185,13 @@ namespace AdbExplorer.Services
             }
 
             Registry.CurrentUser.DeleteSubKeyTree($@"{UninstallRegistryPath}\{packageName}", false);
+            RemoveStartMenuShortcuts(packageName);
             return true;
         }
 
         /// <summary>
-        /// Gets version info for a WSA app from the registry.
+        /// Gets version info for a WSA app from the registry, or from Android when WSA has no
+        /// registry entry for it.
         /// </summary>
         public string GetAppVersionInfo(string packageName)
         {
@@ -197,6 +212,22 @@ namespace AdbExplorer.Services
                     info += $" (code {versionCode.Value})";
                 if (!string.IsNullOrEmpty(publisher))
                     info += $"\nPublisher: {publisher}";
+
+                return info;
+            }
+
+            string? id = ResolveDeviceId(out _);
+            if (id != null)
+            {
+                var result = Adb.RunAdb($"-s {id} shell dumpsys package {packageName}", 10000);
+                var versionName = Regex.Match(result.Output, @"versionName=(\S+)");
+                var versionCode = Regex.Match(result.Output, @"versionCode=(\d+)");
+
+                if (versionName.Success)
+                    info += $"\nVersion: {versionName.Groups[1].Value}" +
+                            (versionCode.Success ? $" (code {versionCode.Groups[1].Value})" : "");
+                else if (versionCode.Success)
+                    info += $"\nVersion code: {versionCode.Groups[1].Value}";
             }
 
             return info;
@@ -228,6 +259,246 @@ namespace AdbExplorer.Services
         public static string GetWsaAppSettingsUri(string packageName)
         {
             return $"wsa-client://app-settings?package={Uri.EscapeDataString(packageName)}";
+        }
+
+        /// <summary>
+        /// Package names from "cmd package query-activities" output: the lines that are just a
+        /// component, "package/activity" (--components), possibly indented (--brief).
+        /// </summary>
+        public static HashSet<string> ParseLauncherPackages(string output)
+        {
+            var packages = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string rawLine in output.Split('\n'))
+            {
+                string line = rawLine.Trim();
+                int slash = line.IndexOf('/');
+                if (slash <= 0 || line.Contains(' '))
+                    continue;
+
+                string packageName = line.Substring(0, slash);
+                if (PackageNameRegex.IsMatch(packageName))
+                    packages.Add(packageName);
+            }
+
+            return packages;
+        }
+
+        /// <summary>
+        /// Packages from "pm list packages -f" whose APK lives under /data: apps the user installed,
+        /// and system apps that were updated (Chrome, Gmail, YouTube, Play Store...). Apps that still
+        /// run from the system image (Settings, Files...) are system apps.
+        /// </summary>
+        public static HashSet<string> ParseUserInstalledPackages(string output)
+        {
+            const string prefix = "package:";
+            var packages = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string rawLine in output.Split('\n'))
+            {
+                string line = rawLine.Trim();
+                if (!line.StartsWith(prefix, StringComparison.Ordinal))
+                    continue;
+
+                // package:<apk path>=<package>; the path itself can contain '='
+                int separator = line.LastIndexOf('=');
+                if (separator <= prefix.Length)
+                    continue;
+
+                string apkPath = line.Substring(prefix.Length, separator - prefix.Length);
+                string packageName = line.Substring(separator + 1);
+                if (apkPath.StartsWith("/data/", StringComparison.Ordinal) && PackageNameRegex.IsMatch(packageName))
+                    packages.Add(packageName);
+            }
+
+            return packages;
+        }
+
+        /// <summary>
+        /// The package a WSA shortcut launches, from its arguments ("/launch wsa://package"), or null.
+        /// </summary>
+        public static string? ParseWsaShortcutPackage(string arguments)
+        {
+            var match = WsaLaunchArgumentsRegex.Match(arguments);
+            return match.Success ? match.Groups[1].Value : null;
+        }
+
+        private sealed record RegistryApp(string? DisplayName, string? DisplayIcon);
+
+        private sealed record ShortcutApp(string Label, string IconPath, int IconIndex);
+
+        private sealed record DeviceApps(HashSet<string> Launchable, HashSet<string>? UserInstalled);
+
+        /// <summary>
+        /// WSA's entries under HKCU's Uninstall key, by Android package name.
+        /// </summary>
+        private static Dictionary<string, RegistryApp> ReadRegistryApps()
+        {
+            var apps = new Dictionary<string, RegistryApp>(StringComparer.Ordinal);
+
+            using var uninstallKey = Registry.CurrentUser.OpenSubKey(UninstallRegistryPath);
+            if (uninstallKey == null) return apps;
+
+            foreach (string subKeyName in uninstallKey.GetSubKeyNames())
+            {
+                using var appKey = uninstallKey.OpenSubKey(subKeyName);
+                if (appKey == null) continue;
+
+                string? androidPackage = appKey.GetValue("AndroidPackageName") as string;
+                if (string.IsNullOrEmpty(androidPackage)) continue;
+
+                apps[androidPackage] = new RegistryApp(
+                    appKey.GetValue("DisplayName") as string,
+                    appKey.GetValue("DisplayIcon") as string);
+            }
+
+            return apps;
+        }
+
+        /// <summary>
+        /// WSA's Start menu shortcuts ("App name.lnk" running WsaClient.exe /launch wsa://package),
+        /// by package name. They name the apps that have no registry entry.
+        /// </summary>
+        private static Dictionary<string, ShortcutApp> ReadStartMenuApps()
+        {
+            var apps = new Dictionary<string, ShortcutApp>(StringComparer.Ordinal);
+            foreach (var (path, packageName, shortcut) in EnumerateWsaShortcuts())
+            {
+                apps.TryAdd(packageName, new ShortcutApp(
+                    Path.GetFileNameWithoutExtension(path), shortcut.IconPath, shortcut.IconIndex));
+            }
+
+            return apps;
+        }
+
+        private static IEnumerable<(string Path, string PackageName, ShortcutInfo Shortcut)> EnumerateWsaShortcuts()
+        {
+            string programs = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+            if (string.IsNullOrEmpty(programs) || !Directory.Exists(programs))
+                yield break;
+
+            var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
+            foreach (string path in Directory.EnumerateFiles(programs, "*.lnk", options))
+            {
+                var shortcut = ShortcutHelper.TryReadShortcut(path);
+                if (shortcut == null) continue;
+
+                string? packageName = ParseWsaShortcutPackage(shortcut.Arguments);
+                if (packageName == null) continue;
+
+                yield return (path, packageName, shortcut);
+            }
+        }
+
+        private static void RemoveStartMenuShortcuts(string packageName)
+        {
+            foreach (var (path, shortcutPackage, _) in EnumerateWsaShortcuts().ToList())
+            {
+                if (!string.Equals(shortcutPackage, packageName, StringComparison.Ordinal))
+                    continue;
+
+                try
+                {
+                    File.Delete(path);
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"Could not delete the shortcut {path}: {ex.Message}");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Asks Android which apps have a launcher icon, and which packages were installed or updated
+        /// by the user. Returns null, with the reason in problem, when Android cannot be asked.
+        /// </summary>
+        private DeviceApps? ReadDeviceApps(out string? problem)
+        {
+            string? id = ResolveDeviceId(out problem);
+            if (id == null)
+                return null;
+
+            var launchable = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string listing in new[] { "--components", "--brief" })
+            {
+                var result = Adb.RunAdb(
+                    $"-s {id} shell cmd package query-activities {listing} " +
+                    "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER", 15000);
+                launchable.UnionWith(ParseLauncherPackages(result.Output));
+                if (launchable.Count > 0)
+                    break;
+            }
+
+            if (launchable.Count == 0)
+            {
+                problem = "Android did not list its apps";
+                return null;
+            }
+
+            var paths = Adb.RunAdb($"-s {id} shell pm list packages -f", 15000);
+            var userInstalled = ParseUserInstalledPackages(paths.Output);
+
+            return new DeviceApps(launchable, userInstalled.Count > 0 ? userInstalled : null);
+        }
+
+        /// <summary>
+        /// The ADB device to ask: the one given to the constructor when it is connected, otherwise a
+        /// connected WSA device. When none is connected but WSA is running, connects to WSA's ADB
+        /// address once. Returns null, with the reason in problem, when there is no such device.
+        /// </summary>
+        private string? ResolveDeviceId(out string? problem)
+        {
+            problem = null;
+            try
+            {
+                var online = Adb.GetDevices()
+                    .Where(d => d.Status == "device")
+                    .Select(d => d.Id)
+                    .ToList();
+
+                if (deviceId != null && online.Contains(deviceId))
+                    return deviceId;
+
+                string? wsaDevice = online.FirstOrDefault(IsWsaDevice);
+                bool wsaRunning = IsWsaRunning();
+
+                if (wsaDevice == null && wsaRunning && !online.Contains(WsaAdbAddress))
+                {
+                    Adb.RunAdb($"connect {WsaAdbAddress}", 5000);
+                    bool connected = Adb.GetDevices().Any(d => d.Id == WsaAdbAddress && d.Status == "device");
+                    if (connected && IsWsaDevice(WsaAdbAddress))
+                        wsaDevice = WsaAdbAddress;
+                }
+
+                if (wsaDevice != null)
+                {
+                    deviceId = wsaDevice;
+                    return wsaDevice;
+                }
+
+                problem = wsaRunning
+                    ? "Android is not reachable over ADB (Developer mode off in WSA Settings?)"
+                    : "Android is not running";
+                return null;
+            }
+            catch (Exception ex)
+            {
+                problem = $"ADB is not available ({ex.Message})";
+                return null;
+            }
+        }
+
+        private bool IsWsaDevice(string id)
+        {
+            var result = Adb.RunAdb($"-s {id} shell getprop ro.hardware", 5000);
+            return result.Output.Trim().StartsWith("windows", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsWsaRunning()
+        {
+            var processes = Process.GetProcessesByName("vmmemWSA");
+            foreach (var process in processes)
+                process.Dispose();
+
+            return processes.Length > 0;
         }
 
         private bool TryOpenWsaAppSettings(string packageName)
@@ -265,45 +536,22 @@ namespace AdbExplorer.Services
 
         private void OpenAppSettingsViaAdb(string packageName)
         {
-            using var process = Process.Start(new ProcessStartInfo
-            {
-                FileName = "adb",
-                Arguments = $"shell am start -a android.settings.APPLICATION_DETAILS_SETTINGS -d package:{packageName}",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            });
+            string id = ResolveDeviceId(out string? problem)
+                ?? throw new InvalidOperationException(problem ?? "Android is not reachable over ADB.");
 
-            if (process == null)
-                throw new InvalidOperationException("Failed to start adb.");
+            var result = Adb.RunAdb(
+                $"-s {id} shell am start -a android.settings.APPLICATION_DETAILS_SETTINGS -d package:{packageName}",
+                10000);
 
-            var outputTask = process.StandardOutput.ReadToEndAsync();
-            var errorTask = process.StandardError.ReadToEndAsync();
-
-            if (!process.WaitForExit(10000))
-            {
-                try
-                {
-                    process.Kill();
-                }
-                catch
-                {
-                    // Ignore cleanup failure.
-                }
-
+            if (result.TimedOut)
                 throw new TimeoutException("ADB timed out while opening app settings.");
-            }
 
-            string output = outputTask.GetAwaiter().GetResult();
-            string error = errorTask.GetAwaiter().GetResult();
-
-            if (process.ExitCode != 0)
+            if (result.ExitCode != 0)
             {
-                string details = FormatAdbProcessOutput(output, error);
+                string details = FormatAdbProcessOutput(result.Output, result.Error);
 
                 if (string.IsNullOrEmpty(details))
-                    details = $"adb exited with code {process.ExitCode}.";
+                    details = $"adb exited with code {result.ExitCode}.";
 
                 throw new InvalidOperationException(details);
             }
@@ -322,31 +570,75 @@ namespace AdbExplorer.Services
                 .Where(message => !string.IsNullOrEmpty(message));
         }
 
-        private ImageSource? LoadIcon(string packageName, string? displayIconPath)
+        private static string? FirstNonEmpty(params string?[] values)
         {
-            // Try the DisplayIcon path from registry first
-            if (!string.IsNullOrEmpty(displayIconPath) && File.Exists(displayIconPath))
-            {
-                var icon = TryLoadImageFile(displayIconPath);
-                if (icon != null) return icon;
-            }
+            return values.FirstOrDefault(value => !string.IsNullOrEmpty(value));
+        }
 
-            // Try WSA LocalState directory
-            string pngPath = Path.Combine(WsaLocalStatePath, $"{packageName}.png");
-            if (File.Exists(pngPath))
+        private ImageSource? LoadIcon(string packageName, string? displayIcon, string? shortcutIconPath, int shortcutIconIndex)
+        {
+            // The registry's DisplayIcon first, then WSA's icon cache, then the Start menu shortcut's icon
+            // (WSA-Next's shortcuts for system apps take theirs from WSA-Next.exe)
+            var candidates = new (string? Path, int Index)[]
             {
-                var icon = TryLoadImageFile(pngPath);
-                if (icon != null) return icon;
-            }
+                SplitIconLocation(displayIcon),
+                (Path.Combine(WsaLocalStatePath, $"{packageName}.png"), 0),
+                (Path.Combine(WsaLocalStatePath, $"{packageName}.ico"), 0),
+                (shortcutIconPath, shortcutIconIndex)
+            };
 
-            string icoPath = Path.Combine(WsaLocalStatePath, $"{packageName}.ico");
-            if (File.Exists(icoPath))
+            foreach (var (candidate, index) in candidates)
             {
-                var icon = TryLoadImageFile(icoPath);
+                if (string.IsNullOrEmpty(candidate))
+                    continue;
+
+                string path = Environment.ExpandEnvironmentVariables(candidate);
+                if (!File.Exists(path))
+                    continue;
+
+                string extension = Path.GetExtension(path);
+                var icon = extension.Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
+                           extension.Equals(".dll", StringComparison.OrdinalIgnoreCase)
+                    ? TryExtractIcon(path, index)
+                    : TryLoadImageFile(path);
                 if (icon != null) return icon;
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// Splits an icon location such as "C:\path\app.exe,1" into the file and the icon index.
+        /// </summary>
+        private static (string? Path, int Index) SplitIconLocation(string? location)
+        {
+            if (string.IsNullOrWhiteSpace(location))
+                return (null, 0);
+
+            int comma = location.LastIndexOf(',');
+            if (comma > 0 && int.TryParse(location.AsSpan(comma + 1), out int index))
+                return (location.Substring(0, comma).Trim().Trim('"'), index);
+
+            return (location.Trim().Trim('"'), 0);
+        }
+
+        private static ImageSource? TryExtractIcon(string path, int index)
+        {
+            try
+            {
+                using var icon = System.Drawing.Icon.ExtractIcon(path, index, 48);
+                if (icon == null)
+                    return null;
+
+                var bitmap = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
+                    icon.Handle, System.Windows.Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+                bitmap.Freeze();
+                return bitmap;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static ImageSource? TryLoadImageFile(string path)

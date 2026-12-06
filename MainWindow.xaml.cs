@@ -848,22 +848,32 @@ namespace AdbExplorer
             adbService.SetCurrentDevice(device.Id);
             activeDeviceId = device.Id;
 
-            // Check if device is rooted (runs su -c id with timeout)
+            // Find out how this device gives root: su, or adb root on debuggable builds (WSA-Next, emulators)
             StatusText.Text = "Checking root access...";
-            isDeviceRooted = await Task.Run(() => adbService.CheckDeviceRooted());
+            var rootMethod = await Task.Run(() => adbService.DetectRootMethod());
+            isDeviceRooted = rootMethod != RootMethod.None;
             device.IsRooted = isDeviceRooted;
 
-            // Restore root mode preference for this device
-            if (isDeviceRooted && settings.IsRootModeEnabled(device.Id))
+            // Restore root mode preference for this device. When adbd already runs as root,
+            // every command runs as root anyway, so root mode is on.
+            if (adbService.IsAdbdRoot)
             {
                 adbService.IsRootMode = true;
-                RootToggleButton.IsChecked = true;
+            }
+            else if (isDeviceRooted && settings.IsRootModeEnabled(device.Id))
+            {
+                if (rootMethod == RootMethod.AdbRoot)
+                    StatusText.Text = "Restarting adbd as root...";
+
+                string? rootError = await Task.Run(() => adbService.SetRootMode(true));
+                if (rootError != null)
+                    Trace.WriteLine($"Could not restore root mode on {device.Id}: {rootError}");
             }
             else
             {
                 adbService.IsRootMode = false;
-                RootToggleButton.IsChecked = false;
             }
+            RootToggleButton.IsChecked = adbService.IsRootMode;
             UpdateRootToggleUI();
 
             // Show App Drawer button if this is a WSA device
@@ -3633,7 +3643,7 @@ namespace AdbExplorer
 
         private void AppDrawerButton_Click(object sender, RoutedEventArgs e)
         {
-            var drawer = new AppDrawerWindow();
+            var drawer = new AppDrawerWindow(adbService, activeDeviceId);
             drawer.Owner = this;
             drawer.Show();
         }
@@ -3646,11 +3656,37 @@ namespace AdbExplorer
                 return;
             }
 
+            string deviceId = activeDeviceId;
             bool enable = RootToggleButton.IsChecked == true;
-            adbService.IsRootMode = enable;
-            settings.SetRootMode(activeDeviceId, enable);
 
+            // Save the choice first: when restarting adbd makes a USB device or emulator reconnect,
+            // selecting the device again then follows this choice, not the previous one
+            settings.SetRootMode(deviceId, enable);
+
+            // With adb root this restarts adbd, which takes a moment: keep the button from being clicked again
+            RootToggleButton.IsEnabled = false;
+            if (adbService.CurrentRootMethod == RootMethod.AdbRoot)
+                StatusText.Text = enable ? "Restarting adbd as root..." : "Restarting adbd without root...";
+
+            string? error = await Task.Run(() => adbService.SetRootMode(enable));
+
+            if (activeDeviceId != deviceId)
+                return; // another device was selected meanwhile; its selection set up the toolbar
+
+            settings.SetRootMode(deviceId, adbService.IsRootMode); // the outcome: off when turning on failed
+            RootToggleButton.IsChecked = adbService.IsRootMode;
             UpdateRootToggleUI();
+
+            if (error != null)
+            {
+                StatusText.Text = "Ready";
+                MessageBox.Show(this, $"Could not turn root mode {(enable ? "on" : "off")}:\n{error}",
+                    "Root Mode", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            else
+            {
+                StatusText.Text = adbService.IsRootMode ? "Root mode on" : "Root mode off";
+            }
 
             // Refresh the folder tree and current directory to show newly accessible content
             await LoadRootFolders();
@@ -3659,10 +3695,13 @@ namespace AdbExplorer
 
         private void UpdateRootToggleUI()
         {
+            bool viaAdbRoot = adbService.CurrentRootMethod == RootMethod.AdbRoot;
             RootToggleButton.IsEnabled = isDeviceRooted;
-            RootToggleButton.ToolTip = isDeviceRooted
-                ? (adbService.IsRootMode ? "Root Mode: ON (click to disable)" : "Root Mode: OFF (click to enable)")
-                : "Root Mode (device not rooted)";
+            RootToggleButton.ToolTip = !isDeviceRooted
+                ? "Root Mode (device not rooted)"
+                : adbService.IsRootMode
+                    ? (viaAdbRoot ? "Root Mode: ON, adbd runs as root (click to disable)" : "Root Mode: ON (click to disable)")
+                    : (viaAdbRoot ? "Root Mode: OFF (click to restart adbd as root)" : "Root Mode: OFF (click to enable)");
 
             // Status bar indicator
             RootStatusItem.Visibility = adbService.IsRootMode ? Visibility.Visible : Visibility.Collapsed;

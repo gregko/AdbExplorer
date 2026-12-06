@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
@@ -22,6 +23,10 @@ namespace AdbExplorer
         private ObservableCollection<AppInfo> apps;
         private ICollectionView appsView;
 
+        // Loading: only the newest load may fill the list
+        private int loadGeneration;
+        private string? listNote;
+
         // Long-press handling
         private DispatcherTimer? longPressTimer;
         private AppInfo? longPressApp;
@@ -31,11 +36,19 @@ namespace AdbExplorer
         private Point dragStartPoint;
         private bool isDragReady;
 
-        public AppDrawerWindow()
+        public AppDrawerWindow() : this(null, null)
+        {
+        }
+
+        /// <summary>
+        /// Lists the apps of deviceId (the main window's WSA device). Without it, the drawer
+        /// looks for a connected WSA device itself.
+        /// </summary>
+        public AppDrawerWindow(AdbService? adbService, string? deviceId)
         {
             InitializeComponent();
 
-            this.appService = new AppService();
+            this.appService = new AppService(adbService, deviceId);
             this.settings = Settings.Load();
 
             apps = new ObservableCollection<AppInfo>();
@@ -80,36 +93,48 @@ namespace AdbExplorer
             CleanupDragTempFiles();
         }
 
-        private void LoadApps()
+        private async void LoadApps()
         {
+            int generation = ++loadGeneration;
             LoadingOverlay.Visibility = Visibility.Visible;
             StatusText.Text = "Loading apps...";
-            apps.Clear();
 
             try
             {
+                // Asking Android over ADB takes a moment: keep the window responsive
                 bool includeSystem = ShowSystemAppsCheckBox.IsChecked == true;
-                var appList = appService.GetInstalledApps(includeSystem);
+                var appList = await Task.Run(() => appService.GetInstalledApps(includeSystem));
+                if (generation != loadGeneration)
+                    return; // a newer load has started
 
+                apps.Clear();
                 foreach (var app in appList)
                     apps.Add(app);
 
-                LoadingOverlay.Visibility = Visibility.Collapsed;
+                listNote = appService.LastDeviceProblem == null
+                    ? null
+                    : $"{appService.LastDeviceProblem}: WSA's list on Windows, may be incomplete";
                 UpdateStatusText();
             }
             catch (Exception ex)
             {
-                LoadingOverlay.Visibility = Visibility.Collapsed;
-                StatusText.Text = $"Error: {ex.Message}";
+                if (generation == loadGeneration)
+                    StatusText.Text = $"Error: {ex.Message}";
+            }
+            finally
+            {
+                if (generation == loadGeneration)
+                    LoadingOverlay.Visibility = Visibility.Collapsed;
             }
         }
 
         private void UpdateStatusText()
         {
             int visible = appsView.Cast<object>().Count();
-            StatusText.Text = visible == apps.Count
+            string count = visible == apps.Count
                 ? $"{apps.Count} apps"
                 : $"{visible} of {apps.Count} apps";
+            StatusText.Text = listNote == null ? count : $"{count} ({listNote})";
         }
 
         // --- Filtering ---
@@ -134,6 +159,10 @@ namespace AdbExplorer
 
         private void ShowSystemAppsCheckBox_Changed(object sender, RoutedEventArgs e)
         {
+            // The constructor restores the checkbox before the window loads; Loaded does the first load
+            if (!IsLoaded)
+                return;
+
             LoadApps();
         }
 
@@ -265,9 +294,10 @@ namespace AdbExplorer
             menu.Items.Add(new Separator());
 
             var infoItem = new MenuItem { Header = "App Info" };
-            infoItem.Click += (s, e) =>
+            infoItem.Click += async (s, e) =>
             {
-                string info = appService.GetAppVersionInfo(app.PackageName);
+                // May ask Android over ADB when WSA has no registry entry for the app
+                string info = await Task.Run(() => appService.GetAppVersionInfo(app.PackageName));
                 MessageBox.Show(info, $"App Info - {app.Label}",
                     MessageBoxButton.OK, MessageBoxImage.Information);
             };
@@ -292,7 +322,7 @@ namespace AdbExplorer
             menu.Items.Add(new Separator());
 
             var uninstallItem = new MenuItem { Header = "Uninstall" };
-            uninstallItem.Click += (s, e) =>
+            uninstallItem.Click += async (s, e) =>
             {
                 var result = MessageBox.Show(
                     $"Uninstall {app.Label} ({app.PackageName})?",
@@ -302,7 +332,8 @@ namespace AdbExplorer
 
                 try
                 {
-                    if (appService.UninstallApp(app.PackageName))
+                    StatusText.Text = $"Uninstalling {app.Label}...";
+                    if (await Task.Run(() => appService.UninstallApp(app.PackageName)))
                     {
                         apps.Remove(app);
                         UpdateStatusText();

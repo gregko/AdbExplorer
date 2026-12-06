@@ -10,11 +10,39 @@ using AdbExplorer.Models;
 
 namespace AdbExplorer.Services
 {
+    /// <summary>
+    /// How the current device gives root access.
+    /// </summary>
+    public enum RootMethod
+    {
+        /// <summary>No root access.</summary>
+        None,
+
+        /// <summary>Commands are wrapped in "su -c" (Magisk, KernelSU, SuperSU).</summary>
+        Su,
+
+        /// <summary>
+        /// adbd itself runs as root ("adb root"), as on userdebug and eng builds such as
+        /// WSA-Next and emulator images. Commands run as root without su.
+        /// </summary>
+        AdbRoot
+    }
+
+    /// <summary>
+    /// Exit code and output of one adb run. ExitCode is -1 when the run timed out.
+    /// </summary>
+    public sealed record AdbResult(int ExitCode, string Output, string Error, bool TimedOut)
+    {
+        public string AllText => string.IsNullOrEmpty(Error) ? Output : Output + Error;
+    }
+
     public class AdbService
     {
         private string adbPath = "adb";
         private string? currentDeviceId;
         private bool isRootMode = false;
+        private RootMethod rootMethod = RootMethod.None;
+        private bool adbdIsRoot = false;
         private readonly HashSet<string> pushMoveWorkaroundDevices = new HashSet<string>(StringComparer.Ordinal);
         private CancellationTokenSource? deviceTrackerCts;
         private Task? deviceTrackerTask;
@@ -25,6 +53,16 @@ namespace AdbExplorer.Services
             get => isRootMode;
             set => isRootMode = value;
         }
+
+        /// <summary>
+        /// How the current device gives root access, as found by <see cref="DetectRootMethod"/>.
+        /// </summary>
+        public RootMethod CurrentRootMethod => rootMethod;
+
+        /// <summary>
+        /// True when adbd on the current device runs as root, so every command already runs as root.
+        /// </summary>
+        public bool IsAdbdRoot => adbdIsRoot;
 
         public AdbService()
         {
@@ -248,6 +286,14 @@ namespace AdbExplorer.Services
 
         public void SetCurrentDevice(string deviceId)
         {
+            if (!string.Equals(currentDeviceId, deviceId, StringComparison.Ordinal))
+            {
+                // Root access belongs to a device: forget it until DetectRootMethod runs for the new one.
+                isRootMode = false;
+                rootMethod = RootMethod.None;
+                adbdIsRoot = false;
+            }
+
             currentDeviceId = deviceId;
         }
 
@@ -293,7 +339,8 @@ namespace AdbExplorer.Services
             if (string.IsNullOrEmpty(currentDeviceId))
                 throw new InvalidOperationException("No device selected");
 
-            if (isRootMode)
+            // With adb root, adbd itself runs as root, so the plain shell already is a root shell.
+            if (isRootMode && rootMethod != RootMethod.AdbRoot)
             {
                 return ExecuteCommand($"-s {currentDeviceId} shell su -c '{EscapeForSingleQuote(command)}'");
             }
@@ -309,6 +356,11 @@ namespace AdbExplorer.Services
         {
             if (string.IsNullOrEmpty(currentDeviceId))
                 throw new InvalidOperationException("No device selected");
+
+            if (rootMethod == RootMethod.AdbRoot)
+            {
+                return ExecuteCommand($"-s {currentDeviceId} shell {command}");
+            }
 
             return ExecuteCommand($"-s {currentDeviceId} shell su -c '{EscapeForSingleQuote(command)}'");
         }
@@ -374,6 +426,43 @@ namespace AdbExplorer.Services
             }
 
             return output;
+        }
+
+        /// <summary>
+        /// Runs adb and returns its exit code with both output streams. Unlike ExecuteCommand it
+        /// gives up after timeoutMs, so a device that does not answer cannot hang the caller.
+        /// </summary>
+        public AdbResult RunAdb(string arguments, int timeoutMs)
+        {
+            using var process = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = adbPath,
+                    Arguments = arguments,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                }
+            };
+
+            process.Start();
+            var outputTask = process.StandardOutput.ReadToEndAsync();
+            var errorTask = process.StandardError.ReadToEndAsync();
+
+            if (!process.WaitForExit(timeoutMs))
+            {
+                // Kill only this adb client: its process tree can include the adb server it started.
+                try { process.Kill(); } catch { }
+                return new AdbResult(-1, string.Empty, string.Empty, true);
+            }
+
+            process.WaitForExit(); // let the output readers finish
+            return new AdbResult(process.ExitCode, outputTask.GetAwaiter().GetResult(),
+                errorTask.GetAwaiter().GetResult(), false);
         }
 
         public bool PullFile(string remotePath, string localPath)
@@ -941,46 +1030,187 @@ namespace AdbExplorer.Services
         }
 
         /// <summary>
-        /// Check if the current device has root (su) access.
-        /// Runs 'su -c id' and checks for uid=0 in the output.
-        /// Uses a timeout to handle Magisk/SuperSU permission prompts.
+        /// Finds out, without changing anything on the device, how the current device gives root access:
+        /// adbd already running as root, su (Magisk, KernelSU), or adbd able to restart as root on a
+        /// debuggable build (ro.debuggable=1) where su does not work, such as WSA-Next, which has no su, and
+        /// emulator images, whose su does not take "su -c". A working su comes first: it needs no restart
+        /// of adbd, which would drop a USB connection for a moment.
         /// </summary>
-        public bool CheckDeviceRooted(int timeoutMs = 10000)
+        public RootMethod DetectRootMethod(int suTimeoutMs = 10000)
+        {
+            rootMethod = RootMethod.None;
+            adbdIsRoot = false;
+
+            if (string.IsNullOrEmpty(currentDeviceId))
+                return rootMethod;
+
+            var probe = RunAdb($"-s {currentDeviceId} shell \"id -u; getprop ro.debuggable\"", 10000);
+            var (uid, debuggable) = ParseRootProbe(probe.Output);
+
+            if (uid == "0")
+            {
+                rootMethod = RootMethod.AdbRoot;
+                adbdIsRoot = true;
+            }
+            else if (CanUseSu(suTimeoutMs))
+            {
+                rootMethod = RootMethod.Su;
+            }
+            else if (debuggable)
+            {
+                rootMethod = RootMethod.AdbRoot;
+            }
+
+            return rootMethod;
+        }
+
+        /// <summary>
+        /// Turns root mode on or off for the current device. With su this only changes how commands are
+        /// run; with adb root it restarts adbd as root (or back as the shell user) and waits until the
+        /// device answers again. IsRootMode reflects the outcome. Returns null on success, or why it failed.
+        /// </summary>
+        public string? SetRootMode(bool enable)
+        {
+            if (string.IsNullOrEmpty(currentDeviceId))
+                return "No device selected.";
+
+            if (rootMethod != RootMethod.AdbRoot)
+            {
+                if (enable && rootMethod == RootMethod.None)
+                {
+                    isRootMode = false;
+                    return "This device does not give root access.";
+                }
+
+                isRootMode = enable;
+                return null;
+            }
+
+            string? error = RestartAdbd(enable);
+            if (error != null && enable && CanUseSu(10000))
+            {
+                // adb root was refused (for example "Rooted debugging" is off), but su works.
+                rootMethod = RootMethod.Su;
+                isRootMode = true;
+                return null;
+            }
+
+            isRootMode = adbdIsRoot;
+            return error;
+        }
+
+        /// <summary>
+        /// Restarts adbd as root or as the shell user ("adb root" / "adb unroot") and waits until the
+        /// device answers as that user. Returns null on success, or why it failed.
+        /// </summary>
+        private string? RestartAdbd(bool asRoot)
+        {
+            string verb = asRoot ? "root" : "unroot";
+            var result = RunAdb($"-s {currentDeviceId} {verb}", 15000);
+            if (result.TimedOut)
+                return $"adb {verb} did not answer.";
+
+            string message = result.AllText.Trim();
+            if (!IsAdbdRestartAccepted(message, asRoot))
+                return string.IsNullOrEmpty(message) ? $"adb {verb} failed." : message;
+
+            string? uid = WaitForAdbdUser(asRoot, 20000);
+            if (uid == null)
+                return $"The device did not answer again after adb {verb}.";
+
+            adbdIsRoot = uid == "0";
+            if (adbdIsRoot != asRoot)
+                return asRoot ? "adbd did not restart as root." : "adbd keeps running as root on this device.";
+
+            return null;
+        }
+
+        /// <summary>
+        /// Polls the current device until its shell answers as root (asRoot) or as another user.
+        /// Returns the last uid seen, or null when the device did not answer at all.
+        /// </summary>
+        private string? WaitForAdbdUser(bool asRoot, int timeoutMs)
+        {
+            var stopwatch = Stopwatch.StartNew();
+            string? lastUid = null;
+
+            while (stopwatch.ElapsedMilliseconds < timeoutMs)
+            {
+                var result = RunAdb($"-s {currentDeviceId} shell id -u", 5000);
+                string uid = result.Output.Trim();
+
+                if (result.ExitCode == 0 && IsNumeric(uid))
+                {
+                    lastUid = uid;
+                    if ((uid == "0") == asRoot)
+                        return uid;
+                }
+                else if (IsNetworkSerial(currentDeviceId))
+                {
+                    // A device connected with "adb connect" may need connecting again after adbd restarts.
+                    RunAdb($"connect {currentDeviceId}", 5000);
+                }
+
+                Thread.Sleep(300);
+            }
+
+            return lastUid;
+        }
+
+        /// <summary>
+        /// Checks whether su gives root on the current device: runs "su -c id" and looks for uid=0.
+        /// Gives up after timeoutMs, which also covers su apps that wait for a confirmation.
+        /// </summary>
+        private bool CanUseSu(int timeoutMs)
         {
             if (string.IsNullOrEmpty(currentDeviceId))
                 return false;
 
             try
             {
-                var process = new Process
-                {
-                    StartInfo = new ProcessStartInfo
-                    {
-                        FileName = adbPath,
-                        Arguments = $"-s {currentDeviceId} shell su -c id",
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        StandardOutputEncoding = Encoding.UTF8
-                    }
-                };
-
-                process.Start();
-                string output = process.StandardOutput.ReadToEnd();
-
-                if (!process.WaitForExit(timeoutMs))
-                {
-                    try { process.Kill(); } catch { }
-                    return false;
-                }
-
-                return output.Contains("uid=0");
+                return RunAdb($"-s {currentDeviceId} shell su -c id", timeoutMs).Output.Contains("uid=0");
             }
             catch
             {
                 return false;
             }
+        }
+
+        /// <summary>
+        /// Parses the output of "id -u; getprop ro.debuggable": the uid of adbd's shell and whether
+        /// the build is debuggable (so that "adb root" can work).
+        /// </summary>
+        public static (string Uid, bool Debuggable) ParseRootProbe(string output)
+        {
+            var lines = output.Split('\n')
+                .Select(line => line.Trim())
+                .Where(line => line.Length > 0)
+                .ToArray();
+
+            string uid = lines.Length > 0 && IsNumeric(lines[0]) ? lines[0] : "";
+            bool debuggable = lines.Length > 1 && lines[1] == "1";
+            return (uid, debuggable);
+        }
+
+        /// <summary>
+        /// True when "adb root" / "adb unroot" accepted the request: adbd restarts, or already runs that
+        /// way. Refusals read like "adbd cannot run as root in production builds".
+        /// </summary>
+        public static bool IsAdbdRestartAccepted(string message, bool asRoot)
+        {
+            return message.Contains("restarting adbd", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains(asRoot ? "already running as root" : "not running as root",
+                       StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsNumeric(string s)
+        {
+            return s.Length > 0 && s.All(char.IsAsciiDigit);
+        }
+
+        private static bool IsNetworkSerial(string? deviceId)
+        {
+            return !string.IsNullOrEmpty(deviceId) && Regex.IsMatch(deviceId, @"^[^\s:]+:\d+$");
         }
 
         /// <summary>

@@ -1,6 +1,35 @@
 ADB Explorer - Version History
 ==============================
 
+Version 1.6.0 - 2026-12-06
+---------------------------
+- Root mode now also works through "adb root", for devices that have no su
+  but run a debuggable Android build: WSA-Next, emulator images, userdebug
+  and eng builds
+  * The root button restarts adbd as root (and back), waits until the device
+    answers again, and reports why when that fails
+  * A working su (Magisk, KernelSU) is still used first, as before
+  * The saved per-device root mode is applied when the device is selected
+  * Note: while root mode is on this way, adbd runs as root for every ADB
+    client, until root mode is turned off or Android restarts
+- App Drawer: lists the launchable apps that Android itself reports over ADB,
+  so apps that WSA keeps no registry entry for are shown too (after moving to
+  WSA-Next that was nearly all of them)
+  * Names and icons come from WSA's registry entries, its Start menu
+    shortcuts and its icon cache
+  * Connects to WSA over ADB by itself when needed; when Android cannot be
+    reached, falls back to WSA's own list on Windows and says in the status
+    bar that it may be incomplete
+  * "Show system apps" now uses Android's information: apps that came with
+    the system image and were never updated count as system apps, except
+    Chrome, Drive, Gmail and Play Store
+  * The list loads in the background, so the window no longer freezes
+- App Drawer: App Info reads the version from Android for apps without a
+  registry entry
+- App Drawer: Uninstall and App Settings now address the WSA device, so they
+  also work while other devices are connected; Uninstall also removes the
+  app's WSA Start menu shortcut
+
 Version 1.5.3 - 2026-05-06
 ---------------------------
 - App Drawer: App Settings now opens the WSA per-app settings deep link first,

@@ -5,8 +5,43 @@ using System.Runtime.InteropServices.ComTypes;
 
 namespace AdbExplorer.Helpers
 {
+    /// <summary>
+    /// What a .lnk file runs: its arguments, and its icon file with the icon's index in it.
+    /// </summary>
+    public sealed record ShortcutInfo(string Arguments, string IconPath, int IconIndex);
+
     public static class ShortcutHelper
     {
+        /// <summary>
+        /// Reads the arguments and icon location of a .lnk file. Returns null when it cannot be read.
+        /// </summary>
+        public static ShortcutInfo? TryReadShortcut(string shortcutPath)
+        {
+            IShellLinkW? link = null;
+            try
+            {
+                link = (IShellLinkW)new ShellLink();
+                ((IPersistFile)link).Load(shortcutPath, 0); // STGM_READ
+
+                var arguments = new System.Text.StringBuilder(1024);
+                link.GetArguments(arguments, arguments.Capacity);
+
+                var iconPath = new System.Text.StringBuilder(1024);
+                link.GetIconLocation(iconPath, iconPath.Capacity, out int iconIndex);
+
+                return new ShortcutInfo(arguments.ToString(), iconPath.ToString(), iconIndex);
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (link != null)
+                    Marshal.ReleaseComObject(link);
+            }
+        }
+
         public static void CreateAppLaunchShortcut(string shortcutPath, string packageName,
             string appLabel, string? deviceName = null, string? iconPath = null)
         {
